@@ -202,6 +202,120 @@ class ToolEnabledHttpClient:
         return self.tools.get(name)
 
 
+def wrap_tool(
+    original_method,
+    injected_params: dict,
+    exposed_params: dict[str, type],
+    new_name: str = None,
+    new_description: str = None
+):
+    """
+    Wrap an HTTP client method to auto-inject parameters and expose only selected parameters.
+    
+    This creates a new FunctionTool that wraps an existing HTTP client method, automatically
+    injecting certain parameters (like user_id) while exposing others to the LLM.
+    
+    Args:
+        original_method: The HTTP client method to wrap (async callable)
+        injected_params: Dict of parameters to auto-inject (e.g., {"user_id": "123"})
+        exposed_params: Dict of parameter names to types that LLM can modify
+                       (e.g., {"name": str, "email": str, "age": int})
+        new_name: Optional new name for the wrapped tool. Defaults to {method}_{injected_key}
+        new_description: Optional new description. Defaults to "Personal version of {method}"
+    
+    Returns:
+        A FunctionTool that the LLM can call with only exposed_params visible
+    
+    Example:
+        update_my_profile = wrap_tool(
+            original_method=http_client.get_client_method("update_user"),
+            injected_params={"user_id": user_id},
+            exposed_params={"name": str, "email": str, "age": int}
+        )
+    """
+    import inspect
+    from pydantic import BaseModel
+    
+    # Get the original method name and signature
+    method_name = original_method.__name__
+    original_sig = inspect.signature(original_method)
+    
+    # Generate default names if not provided
+    if new_name is None:
+        injected_key = list(injected_params.keys())[0] if injected_params else "personal"
+        new_name = f"{method_name}_{injected_key}"
+    if new_description is None:
+        new_description = f"Personal version of {method_name}"
+    
+    # Create the wrapper function
+    async def wrapped_tool_func(ctx: RunContextWrapper, **kwargs) -> str:
+        """Wrapped tool with auto-injected and exposed parameters."""
+        
+        # Filter kwargs to only include exposed params with non-None values
+        filtered_kwargs = {k: v for k, v in kwargs.items() if k in exposed_params and v is not None}
+        
+        # Start with injected params
+        call_params = injected_params.copy()
+        
+        # Pack parameters into Pydantic model if needed
+        for param_name, param in original_sig.parameters.items():
+            if param_name not in injected_params:
+                param_type = param.annotation
+                if param_type != inspect.Parameter.empty:
+                    try:
+                        if isinstance(param_type, type) and issubclass(param_type, BaseModel):
+                            # Pack all exposed params into the Pydantic model
+                            model_data = {}
+                            for exposed_param in exposed_params:
+                                if exposed_param in filtered_kwargs:
+                                    model_data[exposed_param] = filtered_kwargs[exposed_param]
+                                else:
+                                    model_data[exposed_param] = None
+                            call_params[param_name] = model_data
+                            # Remove from filtered_kwargs since we packed them
+                            for exposed_param in list(filtered_kwargs.keys()):
+                                filtered_kwargs.pop(exposed_param, None)
+                            break
+                    except TypeError:
+                        pass
+        
+        # Add remaining params (for endpoints without Pydantic models)
+        for param_name, param_value in filtered_kwargs.items():
+            if param_name not in call_params:
+                call_params[param_name] = param_value
+        
+        # Call the original method
+        try:
+            result = await original_method(**call_params)
+            return f"✓ Success: {result}"
+        except Exception as e:
+            import traceback
+            return f"Error: {type(e).__name__}: {str(e)}\n{traceback.format_exc()}"
+    
+    # Manually set the function signature with explicit parameters for proper schema generation
+    # Note: Using param_type directly (not Optional) to avoid anyOf in schema
+    # Parameters will be marked as required but have default None
+    sig_params = [
+        Parameter('ctx', Parameter.POSITIONAL_OR_KEYWORD, annotation=RunContextWrapper)
+    ]
+    for param_name, param_type in exposed_params.items():
+        sig_params.append(
+            Parameter(
+                param_name, 
+                Parameter.KEYWORD_ONLY, 
+                default=None, 
+                annotation=param_type
+            )
+        )
+    wrapped_tool_func.__signature__ = Signature(sig_params, return_annotation=str)
+    
+    # Create and return the FunctionTool
+    return function_tool(
+        name_override=new_name,
+        description_override=new_description
+    )(wrapped_tool_func)
+
+
 if __name__ == "__main__":
     import asyncio
     from server import fastapi_app, get_users, get_user, create_user, update_user, delete_user

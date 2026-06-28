@@ -16,132 +16,8 @@ from agents import Agent, Runner, function_tool, RunContextWrapper
 
 
 # --------------------------------------------------------------------------- #
-# Tool Wrapper Utility
+# Tool Filter Utility
 # --------------------------------------------------------------------------- #
-
-def wrap_tool(
-    original_tool,
-    injected_params: dict,
-    exposed_params: dict[str, type],
-    http_client,
-    new_name: str,
-    new_description: str
-):
-    """
-    Wrap an existing FunctionTool to auto-inject parameters and expose only selected parameters.
-    
-    This creates a new tool that wraps an existing HTTP client method, automatically injecting
-    certain parameters (like user_id) while exposing others to the LLM.
-    
-    Args:
-        original_tool: The original FunctionTool to wrap
-        injected_params: Dict of parameters to auto-inject (e.g., {"user_id": "123"})
-        exposed_params: Dict of parameter names to types that LLM can modify
-                       (e.g., {"name": str, "email": str, "age": int, "photo": str})
-        http_client: ToolEnabledHttpClient instance to get the original method
-        new_name: New name for the wrapped tool
-        new_description: New description for LLM
-    
-    Returns:
-        A FunctionTool that the LLM can call with only exposed_params visible
-    
-    Example:
-        update_my_profile = wrap_tool(
-            original_tool=update_user_tool,
-            injected_params={"user_id": "123"},
-            exposed_params={"name": str, "email": str, "age": int, "photo": str},
-            http_client=client,
-            new_name="update_my_profile",
-            new_description="Update YOUR profile (name, email, age, photo)"
-        )
-    """
-    import inspect
-    from pydantic import BaseModel
-    
-    # Get the tool name from the original tool
-    tool_name = getattr(original_tool, 'name', None)
-    if not tool_name:
-        raise ValueError("Original tool must have a 'name' attribute")
-    
-    # Create the wrapper function
-    async def wrapped_tool_func(ctx: RunContextWrapper, **kwargs) -> str:
-        """Wrapped tool with auto-injected and exposed parameters."""
-        
-        # Filter kwargs to only include exposed params with non-None values
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k in exposed_params and v is not None}
-        
-        # Start with injected params
-        call_params = injected_params.copy()
-        
-        # Get original method
-        if not http_client or not tool_name:
-            return "Error: Configuration missing"
-        
-        original_method = http_client.get_client_method(tool_name)
-        if not original_method:
-            return f"Error: Tool not found: {tool_name}"
-        
-        # Inspect original signature to detect Pydantic models
-        original_sig = inspect.signature(original_method)
-        
-        # Pack parameters into Pydantic model if needed
-        for param_name, param in original_sig.parameters.items():
-            if param_name not in injected_params:
-                param_type = param.annotation
-                if param_type != inspect.Parameter.empty:
-                    try:
-                        if isinstance(param_type, type) and issubclass(param_type, BaseModel):
-                            # Pack all exposed params into the Pydantic model
-                            model_data = {}
-                            for exposed_param in exposed_params:
-                                if exposed_param in filtered_kwargs:
-                                    model_data[exposed_param] = filtered_kwargs[exposed_param]
-                                else:
-                                    model_data[exposed_param] = None
-                            call_params[param_name] = model_data
-                            # Remove from filtered_kwargs since we packed them
-                            for exposed_param in list(filtered_kwargs.keys()):
-                                filtered_kwargs.pop(exposed_param, None)
-                            break
-                    except TypeError:
-                        pass
-        
-        # Add remaining params (for endpoints without Pydantic models)
-        for param_name, param_value in filtered_kwargs.items():
-            if param_name not in call_params:
-                call_params[param_name] = param_value
-        
-        # Call the original method
-        try:
-            result = await original_method(**call_params)
-            return f"✓ Success: {result}"
-        except Exception as e:
-            import traceback
-            return f"Error: {type(e).__name__}: {str(e)}\n{traceback.format_exc()}"
-    
-    # Manually set the function signature with explicit parameters for proper schema generation
-    # Note: Using param_type directly (not Optional) to avoid anyOf in schema
-    # Parameters will be marked as required but have default None
-    sig_params = [
-        inspect.Parameter('ctx', inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=RunContextWrapper)
-    ]
-    for param_name, param_type in exposed_params.items():
-        sig_params.append(
-            inspect.Parameter(
-                param_name, 
-                inspect.Parameter.KEYWORD_ONLY, 
-                default=None, 
-                annotation=param_type
-            )
-        )
-    wrapped_tool_func.__signature__ = inspect.Signature(sig_params, return_annotation=str)
-    
-    # Create and return the FunctionTool
-    return function_tool(
-        name_override=new_name,
-        description_override=new_description
-    )(wrapped_tool_func)
-
 
 def make_tool_filter(allowed_tools: set[str] | None = None):
     """
@@ -229,13 +105,13 @@ class TerminalContext:
 
 @dataclass
 class BotConfig:
-    """Configuration for the generic bot runtime."""
+    """Configuration for creating bots (immutable)."""
     system_prompt: str | Callable[[ConversationContext], str]
     """
     System prompt - can be static string or callable that takes ConversationContext.
     
-    If callable, it's evaluated once per conversation start to allow dynamic content
-    like user_id, datetime, etc.
+    If callable, it's evaluated on every request to allow dynamic content
+    like user_id, datetime, etc. The prompt is always prepended to the message history.
     """
     tool_factory: Callable[[ConversationContext], dict[str, Any]]
     """
@@ -261,58 +137,123 @@ class BotConfig:
     None = unlimited. Older turns are trimmed when limit is exceeded.
     Example: max_history_turns=10 keeps last 10 user messages + 10 assistant responses.
     """
-    context_builder: Callable[[ConversationContext], str] | None = None
-    """
-    Optional function that builds dynamic context to inject before each user message.
     
-    Signature: def context_builder(context: ConversationContext) -> str
-    
-    Returns a string with current context (e.g., "Current user: {user_id}, Time: {now}")
-    This context is prepended to each user message for real-time awareness.
-    """
+    async def create_bot(self, context: ConversationContext) -> "Bot":
+        """Create a new bot instance for a conversation."""
+        return await Bot.create(self, context)
 
 
-async def run_conversation(config: BotConfig, context: ConversationContext):
-    """
-    Run a single conversation with the given context.
+class Bot:
+    """A single conversation instance - encapsulates all state and behavior."""
     
-    This is the core bot loop - it works with any channel as long as the context
-    implements the ConversationContext protocol (send_message, wait_for_message, user_id).
+    def __init__(
+        self,
+        config: BotConfig,
+        context: ConversationContext,
+        agent: Agent,
+        tools: list,
+        mcp_servers: list,
+        mcp_server_contexts: list
+    ):
+        self.config = config
+        self.context = context
+        self.agent = agent
+        self.tools = tools
+        self.mcp_servers = mcp_servers
+        self._mcp_server_contexts = mcp_server_contexts
+        self.history = []
     
-    The tool_factory is called once at the start to build the agent's tools based
-    on the conversation context (user ID, channel, etc.).
-    
-    If system_prompt is callable, it's regenerated on every request with current context.
-    
-    Args:
-        config: Bot configuration (prompts, model, tool factory)
-        context: Channel-specific conversation context
-    """
-    print(f"New conversation with {context.user_id}")
-    
-    # Build tools for this specific conversation (once at start)
-    tool_config = await config.tool_factory(context)
-    mcp_server_contexts = tool_config.get("mcp_servers", [])
-    tools = tool_config.get("tools", [])
-    
-    # Enter all MCP server context managers
-    async_contexts = []
-    mcp_servers = []
-    try:
+    @classmethod
+    async def create(cls, config: BotConfig, context: ConversationContext) -> "Bot":
+        """Factory: create and initialize a new bot."""
+        print(f"Creating bot for {context.user_id}")
+        
+        # Build tools for this conversation
+        tool_config = await config.tool_factory(context)
+        mcp_server_contexts = tool_config.get("mcp_servers", [])
+        tools = tool_config.get("tools", [])
+        
+        # Enter MCP servers
+        mcp_servers = []
         for mcp_ctx in mcp_server_contexts:
             entered = await mcp_ctx.__aenter__()
-            async_contexts.append(mcp_ctx)
             mcp_servers.append(entered)
         
-        # Note: Agent will be created/updated per-request if system_prompt is callable
-        agent = None
-        system_instructions = None
+        # Create agent
+        agent = Agent(
+            name=config.agent_name,
+            instructions="You are a helpful assistant.",
+            model=config.model,
+            mcp_servers=mcp_servers,
+            tools=tools,
+        )
+        print(f"[AGENT] Created with {len(agent.tools)} tools")
         
-        history = []
+        return cls(config, context, agent, tools, mcp_servers, mcp_server_contexts)
+    
+    def get_system_prompt(self) -> str:
+        """Get current system prompt (static or dynamic)."""
+        if callable(self.config.system_prompt):
+            return self.config.system_prompt(self.context)
+        return self.config.system_prompt
+    
+    def build_history_with_prompt(self, history: list, system_prompt: str) -> list:
+        """Ensure system prompt is first message in history."""
+        if history and history[0].get("role") == "system":
+            history = history[1:]
+        return [{"role": "system", "content": system_prompt}] + history
+    
+    def add_to_history(self, history: list, role: str, content: str) -> list:
+        """Add message to history and trim to max size."""
+        history.append({"role": role, "content": content})
+        return self.trim_history(history)
+    
+    def trim_history(self, history: list) -> list:
+        """Trim conversation history to max size, preserving system message."""
+        if not self.config.max_history_turns or len(history) <= 1:
+            return history
         
-        while True:
-            try:
-                user_msg = await context.wait_for_message()
+        max_messages = (self.config.max_history_turns * 2) + 1
+        
+        if len(history) > max_messages:
+            system_msg = history[0]
+            conversation = history[-(max_messages - 1):]
+            trimmed = [system_msg] + conversation
+            print(f"[HISTORY] Trimmed to last {self.config.max_history_turns} turns ({len(trimmed)} messages)")
+            return trimmed
+        
+        return history
+    
+    async def process_message(self, text: str) -> str:
+        """Process one user message and return response."""
+        system_prompt = self.get_system_prompt()
+        self.history = self.build_history_with_prompt(self.history, system_prompt)
+        self.history = self.add_to_history(self.history, "user", text)
+        
+        print(f"[AGENT] Running with {len(self.agent.tools)} function tools + {len(self.mcp_servers)} MCP server(s)")
+        result = await Runner.run(self.agent, input=self.history, context=self.context)
+        
+        # Debug: Log tool calls
+        if hasattr(result, 'messages'):
+            for msg in result.messages:
+                if hasattr(msg, 'tool_calls') and msg.tool_calls:
+                    for tc in msg.tool_calls:
+                        print(f"[TOOL CALL] {tc.function.name}({tc.function.arguments})")
+                if hasattr(msg, 'tool_call_results') and msg.tool_call_results:
+                    for tcr in msg.tool_call_results:
+                        content_preview = tcr.content[:200] + "..." if len(tcr.content) > 200 else tcr.content
+                        print(f"[TOOL RESULT] {tcr.tool_call_id}: {content_preview}")
+        
+        self.history = result.to_input_list()
+        self.history = self.trim_history(self.history)
+        
+        return result.final_output
+    
+    async def run(self):
+        """Run the conversation loop until error or exit."""
+        try:
+            while True:
+                user_msg = await self.context.wait_for_message()
                 if not user_msg:
                     continue
                 
@@ -327,78 +268,29 @@ async def run_conversation(config: BotConfig, context: ConversationContext):
                 if not text:
                     continue
                 
-                # Regenerate system prompt if it's callable (for dynamic context)
-                if callable(config.system_prompt):
-                    new_instructions = config.system_prompt(context)
-                    # Only recreate agent if instructions changed or it's the first time
-                    if agent is None or new_instructions != system_instructions:
-                        system_instructions = new_instructions
-                        agent = Agent(
-                            name=config.agent_name,
-                            instructions=system_instructions,
-                            model=config.model,
-                            mcp_servers=mcp_servers,
-                            tools=tools,
-                        )
-                        print(f"[AGENT] Updated system prompt")
-                elif agent is None:
-                    # Static system prompt - create agent once
-                    system_instructions = config.system_prompt
-                    agent = Agent(
-                        name=config.agent_name,
-                        instructions=system_instructions,
-                        model=config.model,
-                        mcp_servers=mcp_servers,
-                        tools=tools,
-                    )
+                response = await self.process_message(text)
+                await self.context.send_message(response)
                 
-                # Inject dynamic context before user message if configured
-                if config.context_builder:
-                    context_info = config.context_builder(context)
-                    if context_info:
-                        # Add context as a system message
-                        history.append({"role": "system", "content": context_info})
-                
-                history.append({"role": "user", "content": text})
-                
-                print(f"[AGENT] Running with {len(agent.tools)} function tools + {len(mcp_servers)} MCP server(s)")
-                result = await Runner.run(agent, input=history, context=context)
-                
-                # Debug: Log tool calls
-                if hasattr(result, 'messages'):
-                    for msg in result.messages:
-                        if hasattr(msg, 'tool_calls') and msg.tool_calls:
-                            for tc in msg.tool_calls:
-                                print(f"[TOOL CALL] {tc.function.name}({tc.function.arguments})")
-                        if hasattr(msg, 'tool_call_results') and msg.tool_call_results:
-                            for tcr in msg.tool_call_results:
-                                print(f"[TOOL RESULT] {tcr.tool_call_id}: {tcr.content[:200]}..." if len(tcr.content) > 200 else f"[TOOL RESULT] {tcr.tool_call_id}: {tcr.content}")
-                
-                history = result.to_input_list()
-                
-                # Trim history if max_history_turns is set
-                if config.max_history_turns:
-                    # Each turn = 1 user message + 1 assistant message = 2 messages
-                    max_messages = config.max_history_turns * 2
-                    if len(history) > max_messages:
-                        # Keep the most recent messages
-                        history = history[-max_messages:]
-                        print(f"[HISTORY] Trimmed to last {config.max_history_turns} turns ({len(history)} messages)")
-                
-                await context.send_message(result.final_output)
-                
-            except Exception as e:
-                print(f"Error: {e}")
-                traceback.print_exc()
-                await context.send_message("Sorry, something went wrong. Please try again.")
+        except Exception as e:
+            print(f"Error: {e}")
+            traceback.print_exc()
+            await self.context.send_message("Sorry, something went wrong. Please try again.")
+        finally:
+            await self.cleanup()
     
-    finally:
-        # Clean up all MCP server context managers
-        for mcp_ctx in reversed(async_contexts):
+    async def cleanup(self):
+        """Clean up MCP server resources."""
+        for mcp_ctx in reversed(self._mcp_server_contexts):
             try:
                 await mcp_ctx.__aexit__(None, None, None)
             except Exception as e:
                 print(f"Error closing MCP context: {e}")
+
+
+async def run_conversation(config: BotConfig, context: ConversationContext):
+    """Backward compatibility wrapper - run a conversation using Bot."""
+    bot = await config.create_bot(context)
+    await bot.run()
 
 
 # --------------------------------------------------------------------------- #

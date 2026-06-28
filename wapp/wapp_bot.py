@@ -12,7 +12,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from agents import function_tool, RunContextWrapper
 
-from wapp.bot import BotConfig, run_conversation, ConversationContext
+from wapp.bot import BotConfig, run_conversation
 from wapp.wapp_agent import (
     WAppAgent,
     build_interactive,

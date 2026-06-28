@@ -6,14 +6,16 @@ MCP_TEST
 + see if we can find a clean pattern for the aformentioned user-specific tools.
 + ensure api endpoints don't require all parameters
 + helper in bot.py for make_tool_filter
-- move wrap function to client.py
-- remove BotConfig.context_builder? It seems redundant. In fact, BotConfig itself seems out of place, considering all it does is rebuild the agent + store the history limit? Perhaps it'd be better to pass in an Agent / callable[Agent].
-- Why isn't ConversationContext being implemented in wapp_bot.py?
++ move wrap function to client.py
++ Why isn't ConversationContext being implemented in wapp_bot.py?
++ Refactor BotConfig to abstract and simplify run_conversation logic
++ is passing http_client to wrap_tool necessary?
+- Initialize Agent in BotConfig instead
 
 COURT_ACCESS
 + get mock IoT endpoints working
-- remove DeviceDiscoverer mock functionality, will use mock endpoints instead
-- get DeviceDiscoverer and FacilityManager working
++ remove DeviceDiscoverer mock functionality, will use mock endpoints instead
++ get DeviceDiscoverer and FacilityManager working
 - find better pattern for turning DeviceDiscoverer and FacilityManager into an API.
 - set up facility_server.py v1: will import DeviceDiscoverer and FacilityManager and set up admin-level tools to manage facility directly
 - get SessionManager working

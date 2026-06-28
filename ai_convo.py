@@ -8,10 +8,10 @@ the system prompt, database client, access-control rules, and media dir.
 import os
 from datetime import datetime
 
-from client import ToolEnabledHttpClient
+from client import ToolEnabledHttpClient, wrap_tool
 from server import fastapi_app, get_users, get_user, create_user, update_user, delete_user
 
-from wapp.bot import BotConfig, ConversationContext, wrap_tool
+from wapp.bot import BotConfig, ConversationContext
 from wapp.wapp_bot import run_bot, send_buttons, send_list, make_send_photo
 
 MODEL = "gpt-4o"
@@ -30,7 +30,7 @@ SYSTEM_PROMPT = (
     "Be friendly and concise.\n\n"
     "Current context:\n"
     "- Current time: {current_time}\n"
-    "- User ID: {user_id}\n"
+    "- User ID (for CRUD operations): {user_id}\n"
 )
 
 
@@ -68,23 +68,19 @@ async def tool_factory(context: ConversationContext) -> dict:
         read_tools = [t for t in http_client.get_all_tools() if t.name in NON_ADMIN_TOOLS]
         
         # Create wrapped tools for personal profile management
-        get_user_tool = http_client.get_tool("get_user")
-        update_user_tool = http_client.get_tool("update_user")
-        
+        # wrap_tool auto-injects user_id and can auto-generate or custom name/description
         get_my_profile = wrap_tool(
-            original_tool=get_user_tool,
+            original_method=http_client.get_client_method("get_user"),
             injected_params={"user_id": user_id},
             exposed_params={},  # No parameters - always fetches YOUR profile
-            http_client=http_client,
             new_name="get_my_profile",
             new_description="Get YOUR profile information"
         )
         
         update_my_profile = wrap_tool(
-            original_tool=update_user_tool,
+            original_method=http_client.get_client_method("update_user"),
             injected_params={"user_id": user_id},
             exposed_params={"name": str, "email": str, "age": int},
-            http_client=http_client,
             new_name="update_my_profile",
             new_description="Update YOUR profile (name, email, age)"
         )
