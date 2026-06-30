@@ -10,7 +10,8 @@ MCP_TEST
 + Why isn't ConversationContext being implemented in wapp_bot.py?
 + Refactor BotConfig to abstract and simplify run_conversation logic
 + is passing http_client to wrap_tool necessary?
-- Initialize Agent in BotConfig instead
++ Initialize Agent in BotConfig instead
+- Reorganize into packages
 
 COURT_ACCESS
 + get mock IoT endpoints working

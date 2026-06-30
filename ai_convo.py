@@ -8,11 +8,11 @@ the system prompt, database client, access-control rules, and media dir.
 import os
 from datetime import datetime
 
-from client import ToolEnabledHttpClient, wrap_tool
+from bot.client import ToolEnabledHttpClient, wrap_tool
 from server import fastapi_app, get_users, get_user, create_user, update_user, delete_user
 
-from wapp.bot import BotConfig, ConversationContext
-from wapp.wapp_bot import run_bot, send_buttons, send_list, make_send_photo
+from bot.bot import BotConfig, ConversationContext
+from bot.wapp_bot import run_bot, send_buttons, send_list, make_send_photo
 
 MODEL = "gpt-4o"
 PHOTOS_DIR = os.path.join(os.path.join(os.path.dirname(__file__), "data", "photos"), "*.jpg")  # Could use "*.{jpg,png,gif}" for multiple types
@@ -82,7 +82,7 @@ async def tool_factory(context: ConversationContext) -> dict:
             injected_params={"user_id": user_id},
             exposed_params={"name": str, "email": str, "age": int},
             new_name="update_my_profile",
-            new_description="Update YOUR profile (name, email, age)"
+            new_description="Update YOUR profile (name, email, age). Does not allow updating another user's profile."
         )
         
         all_tools = ui_tools + read_tools + [get_my_profile, update_my_profile]
