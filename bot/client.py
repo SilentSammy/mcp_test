@@ -170,6 +170,16 @@ class ToolEnabledHttpClient:
         
         return client_method
     
+    def register_endpoint(self, endpoint_func) -> None:
+        """Register a single FastAPI endpoint function as a client method and tool"""
+        func_name = endpoint_func.__name__
+        client_method = self.make_client_method(endpoint_func)
+        self.client_methods[func_name] = client_method
+        
+        # Create a FunctionTool from the client method
+        tool = function_tool()(client_method)
+        self.tools[func_name] = tool
+
     def register_endpoints(self, endpoint_funcs: list) -> None:
         """
         Auto-generate client methods and tools for endpoint functions.
@@ -178,16 +188,7 @@ class ToolEnabledHttpClient:
             endpoint_funcs: List of FastAPI endpoint functions
         """
         for func in endpoint_funcs:
-            func_name = func.__name__
-            print(f"Registering endpoint: {func_name}")
-            
-            # Generate client method
-            client_method = self.make_client_method(func)
-            self.client_methods[func_name] = client_method
-            
-            # Generate tool from client method
-            tool = function_tool()(client_method)
-            self.tools[func_name] = tool
+            self.register_endpoint(func)
     
     def get_all_tools(self) -> list:
         """Return all generated tools for use in Agent"""

@@ -11,7 +11,7 @@ MCP_TEST
 + Refactor BotConfig to abstract and simplify run_conversation logic
 + is passing http_client to wrap_tool necessary?
 + Initialize Agent in BotConfig instead
-- Reorganize into packages
++ Reorganize into packages
 
 COURT_ACCESS
 + get mock IoT endpoints working
